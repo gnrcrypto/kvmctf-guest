@@ -21,6 +21,14 @@
  * All UAPI structs are embedded verbatim from v6.18.54 headers
  * (include/uapi/linux/kvm.h + arch/x86/include/uapi/asm/kvm.h) so the guest
  * does not need matching kernel headers and ioctl size-encoding is exact.
+ *
+ * v1.1 (2026-11-30): (1) op_set_nested_state buffer enlarged to cover the
+ * full datasz range (0..0x20FF) - v1.0 could heap-overflow by up to 191
+ * bytes and self-abort the child with SIGABRT (seen at seeds 1006/1009/
+ * 1024/1025; those aborts were a fuzzer bug, NOT a kernel finding).
+ * (2) on_fatal() diagnostics: a child abort/segv now prints
+ * "[vmN] FATAL sig=... iter=... opbucket=...". RNG stream unchanged, so
+ * v1.0 seed runs remain comparable and aborted-seed tails can be rerun.
  */
 
 #define _GNU_SOURCE
@@ -972,17 +980,25 @@ static void op_set_vcpu_events(int vcpu_fd)
 
 static void op_set_nested_state(int vcpu_fd)
 {
-	/* kvm_nested_state header + optional vmcs12/shadow data region. */
+	/* kvm_nested_state header + optional vmcs12/shadow data region.
+	 *
+	 * v1.1 FIX: the buffer must cover the full default-case datasz range
+	 * (rndn(0x2100) -> 0..0x20FF). The v1.0 buffer was 0x2000+64 bytes,
+	 * so any datasz above 0x2040 made fill_rand write past the end of the
+	 * calloc'd buffer into glibc heap metadata -> late SIGABRT (seeds
+	 * 1006/1009/1024/1025 aborted this way; fuzzer bug, NOT a kernel
+	 * finding). Capacity is now 0x2100+64, in bounds for every datasz.
+	 */
 	static uint8_t *buf;
 	size_t datasz;
 	struct kvm_nested_state *ns;
 
 	if (!buf) {
-		buf = calloc(1, sizeof(struct kvm_nested_state) + 0x2000 + 64);
+		buf = calloc(1, sizeof(struct kvm_nested_state) + 0x2100 + 64);
 		if (!buf)
 			exit(ENOMEM);
 	}
-	memset(buf, 0, sizeof(struct kvm_nested_state) + 0x2000 + 64);
+	memset(buf, 0, sizeof(struct kvm_nested_state) + 0x2100 + 64);
 	ns = (struct kvm_nested_state *)buf;
 
 	switch (rndn(4)) {
@@ -1096,6 +1112,23 @@ static void op_set_tsc_khz(int vcpu_fd)
 }
 
 static volatile sig_atomic_t run_interrupted;
+static volatile sig_atomic_t g_diag_vm, g_diag_iter, g_diag_op;
+
+/*
+ * v1.1 diagnostics: any child abort/segv self-identifies (vm, iteration,
+ * op bucket) so a future anomaly is attributable in one read of the log.
+ * The bucket ranges map 1:1 to the op classes in the dispatch chain below.
+ */
+static void on_fatal(int sig)
+{
+	char msg[160];
+	int n = snprintf(msg, sizeof(msg),
+			 "[vm%d] FATAL sig=%d at iter=%lld opbucket=%d\n",
+			 (int)g_diag_vm, sig, (long long)g_diag_iter,
+			 (int)g_diag_op);
+	(void)write(STDERR_FILENO, msg, n);
+	_exit(128 + sig);
+}
 
 static void on_alarm(int sig)
 {
@@ -1178,42 +1211,53 @@ static int child_main(int vm_idx, uint64_t iters, uint64_t seed)
 		   vcpu_fd, 0);
 
 	signal(SIGALRM, on_alarm);
+	signal(SIGABRT, on_fatal);
+	signal(SIGSEGV, on_fatal);
+	signal(SIGBUS, on_fatal);
+	g_diag_vm = vm_idx;
 
 	for (uint64_t it = 0; it < iters; it++) {
 		uint64_t op = rnd64();
+		/* v1.1: compute the dispatch bucket once; also latched into
+		 * g_diag_op so on_fatal() can report the op bucket at the
+		 * moment of a child abort. Behavior and the RNG stream are
+		 * unchanged: bucket == op % 1024, computed identically. */
+		uint64_t bucket = op % 1024;
+		g_diag_iter = (sig_atomic_t)it;
+		g_diag_op = (sig_atomic_t)bucket;
 
 		/* weights (out of 1024): MSRS 380, NESTED 160, CPUID2 100,
 		 * SREGS 80, REGS 60, VCPU_EVENTS 50, FPU 30, LAPIC 30,
 		 * RUN 20, then VM-level ops ~110 total. */
-		if (op % 1024 < 380)
+		if (bucket < 380)
 			op_set_msrs(vcpu_fd);
-		else if (op % 1024 < 540)
+		else if (bucket < 540)
 			op_set_nested_state(vcpu_fd);
-		else if (op % 1024 < 640)
+		else if (bucket < 640)
 			op_set_cpuid2(vcpu_fd);
-		else if (op % 1024 < 720)
+		else if (bucket < 720)
 			op_set_sregs(vcpu_fd);
-		else if (op % 1024 < 780)
+		else if (bucket < 780)
 			op_set_regs(vcpu_fd);
-		else if (op % 1024 < 830)
+		else if (bucket < 830)
 			op_set_vcpu_events(vcpu_fd);
-		else if (op % 1024 < 860)
+		else if (bucket < 860)
 			op_set_fpu(vcpu_fd);
-		else if (op % 1024 < 890)
+		else if (bucket < 890)
 			op_set_lapic(vcpu_fd);
-		else if (op % 1024 < 910)
+		else if (bucket < 910)
 			op_run(vcpu_fd);
-		else if (op % 1024 < 940)
+		else if (bucket < 940)
 			op_set_irqchip(vm_fd);
-		else if (op % 1024 < 960)
+		else if (bucket < 960)
 			op_set_gsi_routing(vm_fd);
-		else if (op % 1024 < 980)
+		else if (bucket < 980)
 			op_irq_line(vm_fd);
-		else if (op % 1024 < 990)
+		else if (bucket < 990)
 			op_set_pit2(vm_fd);
-		else if (op % 1024 < 1000)
+		else if (bucket < 1000)
 			op_set_clock(vm_fd);
-		else if (op % 1024 < 1010)
+		else if (bucket < 1010)
 			op_translate(vcpu_fd);
 		else
 			op_set_tsc_khz(vcpu_fd);
