@@ -1,5 +1,5 @@
 /*
- * flagstab v1 - kvmCTF directed write_flag/read_flag hail-mary.
+ * flagstab v1.1 - kvmCTF directed write_flag/read_flag hail-mary.
  *
  * RATIONALE (Session 21t): flaghunt v2 swept the hypercall ABI and returned
  * 0 anomalies. This tool does the OPPOSITE of the kvmfuzz storm: instead of
@@ -411,6 +411,7 @@ static uint8_t *g_ram;               /* GPA 0x1000..0x3fff == g_ram[0..0x2fff] *
 static int g_vcpu_mmap_sz;
 static jmp_buf run_jmp;
 static volatile sig_atomic_t run_tmo;
+static int g_l1_dead;   /* /dev/kvm unusable here: skip all L1 probes */
 
 static void on_alarm(int sig)
 {
@@ -471,9 +472,13 @@ static int l1_fresh(void)
 	}
 	l1_close();
 
+	if (g_l1_dead)
+		return -1;
 	g_vm_fd = ioctl(g_kvm_fd, KVM_CREATE_VM, 0);
 	if (g_vm_fd < 0) {
-		printf("[L1] KVM_CREATE_VM: %s\n", strerror(errno));
+		printf("[L1] KVM_CREATE_VM: %s - /dev/kvm unusable; "
+		       "skipping all L1 probes\n", strerror(errno));
+		g_l1_dead = 1;
 		return -1;
 	}
 	memset(&region, 0, sizeof(region));
@@ -604,21 +609,21 @@ struct vmx_stub {
 
 static const struct vmx_stub stubs[] = {
 	/* VMCLEAR m64            : 66 0F C7 /6  [rip+d32] */
-	{ "vmclear",  OP_PTR,   8, {0x66,0x0f,0xc7,0x35,0,0,0,0}, 0, 0, 0 },
+	{ "vmclear",  OP_PTR,   8, {0x66,0x0f,0xc7,0x35,0,0,0,0}, 0, 0, 0, 0 },
 	/* VMPTRLD m64            : 0F C7 /6   [rip+d32] */
-	{ "vmptrld",  OP_PTR,   7, {0x0f,0xc7,0x35,0,0,0,0,0},    0, 0, 0 },
+	{ "vmptrld",  OP_PTR,   7, {0x0f,0xc7,0x35,0,0,0,0,0},    0, 0, 0, 0 },
 	/* VMXON m64              : F3 0F C7 /6 [rip+d32] */
-	{ "vmxon",    OP_PTR,   8, {0xf3,0x0f,0xc7,0x35,0,0,0,0}, 0, 0, 0 },
+	{ "vmxon",    OP_PTR,   8, {0xf3,0x0f,0xc7,0x35,0,0,0,0}, 0, 0, 0, 0 },
 	/* VMPTRST m64            : 0F C7 /7  [rip+d32] */
-	{ "vmptrst",  OP_PTR,   7, {0x0f,0xc7,0x3d,0,0,0,0,0},    0, 0, 0 },
+	{ "vmptrst",  OP_PTR,   7, {0x0f,0xc7,0x3d,0,0,0,0,0},    0, 0, 0, 0 },
 	/* VMWRITE [rip+d32], rax : 0F 79 /r (mem = field enc, rax = value) */
-	{ "vmwrite",  OP_FIELD, 7, {0x0f,0x79,0x05,0,0,0,0,0},    0, 1, 0 },
+	{ "vmwrite",  OP_FIELD, 7, {0x0f,0x79,0x05,0,0,0,0,0},    0, 1, 0, 0 },
 	/* VMREAD rax, [rip+d32]  : 0F 78 /r (mem = field enc, rax receives) */
-	{ "vmread",   OP_FIELD, 7, {0x0f,0x78,0x05,0,0,0,0,0},    0, 0, 0 },
+	{ "vmread",   OP_FIELD, 7, {0x0f,0x78,0x05,0,0,0,0,0},    0, 0, 0, 0 },
 	/* INVEPT rax, m128       : 66 0F 38 80 /r (rax = type 2) */
-	{ "invept",   OP_PTR,   8, {0x66,0x0f,0x38,0x80,0x05,0,0,0}, 2, 0, 0 },
+	{ "invept",   OP_PTR,   8, {0x66,0x0f,0x38,0x80,0x05,0,0,0}, 2, 0, 0, 0 },
 	/* INVVPID rax, m128      : 66 0F 38 81 /r (rax = type 1) */
-	{ "invvpid",  OP_PTR,   8, {0x66,0x0f,0x38,0x81,0x05,0,0,0}, 1, 0, 0 },
+	{ "invvpid",  OP_PTR,   8, {0x66,0x0f,0x38,0x81,0x05,0,0,0}, 1, 0, 0, 0 },
 	/* VMFUNC (eax=0, ecx=0)  : 0F 01 D4 */
 	{ "vmfunc",   OP_NONE,  3, {0x0f,0x01,0xd4,0,0,0,0,0},    0, 0, 0, 1 },
 	/* VMLAUNCH               : 0F 01 C2 */
@@ -652,7 +657,7 @@ static void b_stub(int si, int vi)
 	int ret;
 
 	if (l1_fresh() < 0) {
-		printf("[B] fresh VM failed; Phase B aborted\n");
+		printf("[B] /dev/kvm unavailable; Phase B skipped\n");
 		return;
 	}
 
@@ -876,7 +881,8 @@ static struct c_result c_attempt(const char *name, const uint8_t *blob,
 
 	memset(&cr, 0, sizeof(cr));
 	if (l1_fresh() < 0) {
-		printf("[C] %s: fresh VM failed\n", name);
+		printf("[C] /dev/kvm unavailable; Phase C skipped at %s\n",
+		       name);
 		cr.exit = 0xfffffffd;
 		return cr;
 	}
@@ -1016,7 +1022,7 @@ static void phase_d(void)
 		uint32_t ex = 0;
 
 		if (l1_fresh() < 0) {
-			printf("[D] fresh VM failed; Phase D aborted\n");
+			printf("[D] /dev/kvm unavailable; Phase D skipped\n");
 			return;
 		}
 		memset(g_ram, 0, 8);
@@ -1107,7 +1113,7 @@ int main(void)
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 
-	printf("flagstab v1 - kvmCTF directed flag-target hail-mary\n");
+	printf("flagstab v1.1 - kvmCTF directed flag-target hail-mary\n");
 	printf("W_VA=0x%016llx R_VA=0x%016llx W_PA=0x%llx R_PA=0x%llx\n",
 	       (unsigned long long)W_VA, (unsigned long long)R_VA,
 	       (unsigned long long)W_PA, (unsigned long long)R_PA);
