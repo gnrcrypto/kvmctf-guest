@@ -7,7 +7,7 @@ set -u
 
 BASE="https://raw.githubusercontent.com/gnrcrypto/kvmctf-guest/main"
 WORK="/root/kvmctf-fuzz"
-KVMFUZZ_MD5="f0df7d913a115ec41699c44c901604ff"
+KVMFUZZ_MD5="1ec057c29bd007129cebc7cc80a99cef"
 HC100_MD5="8b8ab723ee35d128b69cc2d743d6dc1b"
 
 echo "[1/5] installing toolchain (gcc, make) ..."
